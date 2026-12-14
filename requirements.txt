@@ -1,6 +1,6 @@
 fastapi
 uvicorn[standard]
-yt-dlp==2026.12.06
+yt-dlp==2026.12.12
 requests
 pydantic
 psutil
