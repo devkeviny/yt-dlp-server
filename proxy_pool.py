@@ -96,6 +96,73 @@ def is_content_error(message) -> bool:
     return any(p in text for p in CONTENT_ERROR_PATTERNS)
 
 
+# Erros TRANSITORIOS do YouTube/yt-dlp: bot-check, formato indisponivel num
+# player_client, 403/429 momentaneo, falha de extracao. O proxy residencial
+# NAO pode ser quarentenado por isso — o IP esta bom, a resposta do YouTube e
+# que variou; a conduta certa e RETRY no mesmo residencial (outro
+# player_client/formato costuma passar). Incidente 14/dez: o pool quarentenou
+# socks5h://tailscale:1080 (request_failed, 300s) e queimou o deadline do
+# cliente em dezenas de proxies publicos lentos, embora o residencial
+# respondesse extract_info em ~10s no teste direto.
+TRANSIENT_ERROR_PATTERNS = (
+    "sign in to confirm",
+    "not a bot",
+    "confirm you",
+    "requested format is not available",
+    "no video formats found",
+    "failed to extract any player response",
+    "unable to extract",
+    "http error 403",
+    "http error 429",
+    "too many requests",
+    "try again later",
+    "player response",
+    "incomplete data received",
+)
+
+# Falhas REAIS de conexao do proxy: so estas contam para quarentenar o
+# residencial, e mesmo assim apenas apos repeticao (FRP_FAILURE_THRESHOLD).
+CONNECTION_ERROR_PATTERNS = (
+    "unable to connect to proxy",
+    "tunnel connection failed",
+    "connection refused",
+    "connection reset",
+    "connection aborted",
+    "failed to establish a new connection",
+    "timed out",
+    "timeout",
+    "proxy error",
+    "socks",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "network is unreachable",
+    "no route to host",
+)
+
+# Quantas falhas de conexao CONSECUTIVAS quarentenam o residencial.
+FRP_FAILURE_THRESHOLD = int(os.getenv("FRP_FAILURE_THRESHOLD", "3"))
+
+
+def classify_error(message) -> str:
+    """Classifica um erro do yt-dlp: 'content' | 'transient' | 'connection' | 'other'.
+
+    - content: o video esta indisponivel (fail-fast, nenhum proxy revive).
+    - transient: bot-check/formato/403/429 momentaneo (retry no mesmo proxy,
+      nunca quarantena o residencial).
+    - connection: o proxy nao conectou (conta para quarentena; o residencial
+      so cai apos FRP_FAILURE_THRESHOLD falhas consecutivas).
+    - other: desconhecido (quarentena p/ publicos; residencial nao cai).
+    """
+    text = (str(message) if message is not None else "").lower()
+    if any(p in text for p in CONTENT_ERROR_PATTERNS):
+        return "content"
+    if any(p in text for p in TRANSIENT_ERROR_PATTERNS):
+        return "transient"
+    if any(p in text for p in CONNECTION_ERROR_PATTERNS):
+        return "connection"
+    return "other"
+
+
 class SmartProxyPool:
     def __init__(self, data_dir: str):
         self.data_dir = data_dir
@@ -119,6 +186,7 @@ class SmartProxyPool:
             "health_cycles": 0,
         }
         self.current_index = 0
+        self.frp_consecutive_failures = 0  # falhas de CONEXAO seguidas do residencial
         self.latency_ms = {}
         self._lock = threading.RLock()
         self._running = False
@@ -289,8 +357,47 @@ class SmartProxyPool:
         self.save_state()
 
     # Compat: o restante do app chamava evict_proxy()
-    def mark_failure(self, proxy: str, reason: str = "request_failed"):
+    def mark_failure(self, proxy: str, reason: str = "request_failed", error=None):
+        """Registra falha de um proxy. Retorna True se quarentenou.
+
+        Regras (incidente 14/dez):
+        - erro de CONTEUDO nunca quarantena (o video e que esta morto);
+        - o RESIDENCIAL (FRP) so e quarentenado por falhas REAIS de conexao
+          repetidas (FRP_FAILURE_THRESHOLD consecutivas) — bot-check, formato
+          indisponivel e 403/429 transitorios geram retry no mesmo
+          residencial, nunca quarentena;
+        - proxies publicos quarentenam na primeira falha nao-conteudo.
+        """
+        if not proxy:
+            return False
+        kind = classify_error(error) if error is not None else "connection"
+        if kind == "content":
+            logger.info(f"[ProxyPool] erro de conteudo via '{proxy}': sem quarentena.")
+            return False
+        if self.frp_proxy and proxy == self.frp_proxy:
+            if kind != "connection":
+                logger.info(f"[ProxyPool] falha {kind} no residencial: retry sem quarentena.")
+                return False
+            with self._lock:
+                self.frp_consecutive_failures += 1
+                n = self.frp_consecutive_failures
+            if n < FRP_FAILURE_THRESHOLD:
+                logger.warning(f"[ProxyPool] residencial: falha de conexao {n}/"
+                               f"{FRP_FAILURE_THRESHOLD} (ainda sem quarentena).")
+                return False
+            self.quarantine(proxy, reason=f"frp_connection_x{n}")
+            return True
         self.quarantine(proxy, reason=reason)
+        return True
+
+    def mark_success(self, proxy: str):
+        """Sucesso zera o contador de falhas do residencial e limpa quarentena."""
+        if not proxy:
+            return
+        with self._lock:
+            if self.frp_proxy and proxy == self.frp_proxy:
+                self.frp_consecutive_failures = 0
+            self.quarantine_until.pop(proxy, None)
 
     def _revive_expired(self):
         now = time.time()
@@ -316,9 +423,14 @@ class SmartProxyPool:
         """
         # Listas ao vivo a cada uso (limitado pelo TTL curto).
         self._refresh_if_stale()
+        # O residencial so sai da frente se earned quarentena por falhas
+        # REAIS de conexao repetidas (mark_failure); nesse caso tentar de
+        # novo so queimaria o deadline do cliente.
+        self._revive_expired()
+        frp_available = bool(self.frp_proxy) and self.frp_proxy not in self.quarantine_until
         if self.single_proxy:
             ordered = []
-            if self.frp_proxy:
+            if frp_available:
                 ordered.append(self.frp_proxy)
             if self.single_proxy != self.frp_proxy:
                 ordered.append(self.single_proxy)
@@ -347,15 +459,39 @@ class SmartProxyPool:
                 self.stats["requests_fallback"] += 1
         # FRP PRIMARIO (decisao do usuario, 22/out): o celular entrega em
         # segundos; com o FRP por ultimo, o download queimava o timeout do
-        # cliente (600s) tentando proxies publicos mortos do pool.
+        # cliente tentando proxies publicos mortos do pool.
         ordered = []
-        if self.frp_proxy:
+        if frp_available:
             ordered.append(self.frp_proxy)
             self.stats["requests_frp"] += 1
         ordered.extend(c for c in candidates if c != self.frp_proxy)
         if ALLOW_DIRECT_FALLBACK and None not in ordered:
             ordered.append(None)
         return ordered
+
+    def attempt_plan(self, frp_retries: int = 3, max_public: int = 3):
+        """Plano de tentativas de UMA requisicao, em ordem:
+
+        residencial repetido `frp_retries` vezes (retry proprio antes de
+        qualquer publico) -> ate `max_public` proxies publicos -> direto
+        (None) por ultimo. O residencial so fica fora se estiver em
+        quarentena legitima (falhas de conexao repetidas).
+        """
+        candidates = self.get_candidates(limit=max(max_public, 1))
+        plan = []
+        publics = []
+        direct = False
+        for c in candidates:
+            if c is None:
+                direct = True
+            elif self.frp_proxy and c == self.frp_proxy:
+                plan.extend([c] * max(1, frp_retries))
+            else:
+                publics.append(c)
+        plan.extend(publics[:max_public])
+        if direct:
+            plan.append(None)
+        return plan
 
     def get_candidate(self):
         """Um unico candidato (round-robin), como no OFM."""

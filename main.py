@@ -49,7 +49,19 @@ except Exception:
 # Proxy pool (port do SmartProxyPool do OFM — quarentena com cooldown,
 # health check neutro, rotacao round-robin). Ver proxy_pool.py.
 # ============================================================
-from proxy_pool import SmartProxyPool, is_content_error
+from proxy_pool import SmartProxyPool, is_content_error, classify_error
+
+# Deadlines (incidente 14/dez): o cliente OpenShorts tem deadline total de
+# 1800s incluindo os retries dele. Uma requisicao aqui precisa concluir ou
+# FALHAR com motivo bem antes disso — nunca pendurar >6 min em proxies
+# publicos lentos nem responder 200 com corpo vazio.
+DOWNLOAD_DEADLINE_S = float(os.getenv('YTDLP_DOWNLOAD_DEADLINE_S', '540'))
+FIRST_BYTE_TIMEOUT_S = float(os.getenv('YTDLP_FIRST_BYTE_TIMEOUT_S', '60'))
+STALL_TIMEOUT_S = float(os.getenv('YTDLP_STALL_TIMEOUT_S', '90'))
+FRP_RETRIES = int(os.getenv('YTDLP_FRP_RETRIES', '3'))
+MAX_PUBLIC_ATTEMPTS = int(os.getenv('YTDLP_MAX_PUBLIC_ATTEMPTS', '3'))
+INFO_DEADLINE_S = float(os.getenv('YTDLP_INFO_DEADLINE_S', '120'))
+INFO_ATTEMPT_TIMEOUT_S = float(os.getenv('YTDLP_INFO_ATTEMPT_TIMEOUT_S', '40'))
 
 proxy_pool = SmartProxyPool(DATA_DIR)
 proxy_pool.start_background()
@@ -190,7 +202,7 @@ def _detect_platform(url):
 # ============================================================
 def _build_cmd(url, fmt, proxy, q=0):
     cmd = ['yt-dlp', url, '--quiet', '--no-warnings', '--no-playlist', '-o', '-',
-           '--retries', '3', '--fragment-retries', '3', '--socket-timeout', '30',
+           '--retries', '2', '--fragment-retries', '2', '--socket-timeout', '20',
            '--extractor-args', 'youtube:player_client=android']
     if proxy:
         cmd += ['--proxy', proxy]
@@ -208,60 +220,173 @@ def _build_cmd(url, fmt, proxy, q=0):
             cmd += ['--audio-quality', '192']
     return cmd
 
-def stream_download(url, fmt, q=0, meta=None):
-    candidates = proxy_pool.get_candidates(limit=5)
-    start = time.time()
+class DownloadError(Exception):
+    """Falha de download com status HTTP explicito (nunca 200 vazio)."""
+    def __init__(self, status, detail):
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+def _run_attempt(url, fmt, q, proxy, deadline_ts):
+    """Uma tentativa de download p/ arquivo temporario.
+
+    Retorna (path, size, err_text). Mata o yt-dlp se nao houver primeiro
+    byte em FIRST_BYTE_TIMEOUT_S, se o fluxo travar por STALL_TIMEOUT_S ou
+    se o deadline total estourar — proxy publico lento nao pode pendurar a
+    requisicao (incidente 14/dez: >6 min sem responder).
+    """
+    import tempfile
+    tmpdir = os.path.join(DATA_DIR, 'tmpdl')
+    os.makedirs(tmpdir, exist_ok=True)
+    fd, path = tempfile.mkstemp(dir=tmpdir, suffix='.part')
+    err_path = path + '.err'
+    size = 0
+    try:
+        cmd = _build_cmd(url, fmt, proxy, q)
+        with os.fdopen(fd, 'wb') as out, open(err_path, 'wb') as errf:
+            proc = subprocess.Popen(cmd, stdout=out, stderr=errf, bufsize=0)
+            started = time.monotonic()
+            last_growth = started
+            last_size = 0
+            while True:
+                rc = proc.poll()
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    size = last_size
+                now = time.monotonic()
+                if size > last_size:
+                    last_size = size
+                    last_growth = now
+                if rc is not None:
+                    break
+                if now >= deadline_ts:
+                    proc.kill()
+                    proc.wait()
+                    return path, 0, f"deadline total de {DOWNLOAD_DEADLINE_S:.0f}s excedido"
+                if size == 0 and now - started > FIRST_BYTE_TIMEOUT_S:
+                    proc.kill()
+                    proc.wait()
+                    return path, 0, f"sem primeiro byte em {FIRST_BYTE_TIMEOUT_S:.0f}s (proxy lento/morto)"
+                if size > 0 and now - last_growth > STALL_TIMEOUT_S:
+                    proc.kill()
+                    proc.wait()
+                    return path, 0, f"fluxo travado por {STALL_TIMEOUT_S:.0f}s apos {size} bytes"
+                time.sleep(0.5)
+        size = os.path.getsize(path)
+        err_text = ""
+        try:
+            with open(err_path, 'rb') as ef:
+                err_text = ef.read().decode('utf-8', errors='ignore')
+        except Exception:
+            pass
+        if size == 0 and not err_text.strip():
+            err_text = f"yt-dlp saiu com codigo {proc.returncode} sem produzir bytes"
+        return path, size, err_text
+    except Exception:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    finally:
+        try:
+            os.unlink(err_path)
+        except OSError:
+            pass
+
+
+def prepare_download(url, fmt, q=0, meta=None):
+    """Executa o plano de tentativas e devolve (path, size) de um arquivo
+    REAL (>0 bytes), ou levanta DownloadError com status/motivo explicitos.
+
+    Ordem: residencial com retry proprio -> ate MAX_PUBLIC_ATTEMPTS publicos
+    -> direto. Deadline total DOWNLOAD_DEADLINE_S. Erro de conteudo = 404
+    fail-fast; bot-check/formato no residencial = retry sem quarentena.
+    """
     title = (meta or {}).get('title') if meta else None
     thumb = (meta or {}).get('thumbnail') if meta else None
-    content_error = None
-    for attempt_proxy in candidates:
-        bytes_sent = 0
+    start = time.monotonic()
+    deadline_ts = start + DOWNLOAD_DEADLINE_S
+    plan = proxy_pool.attempt_plan(frp_retries=FRP_RETRIES,
+                                   max_public=MAX_PUBLIC_ATTEMPTS)
+    errors = []
+    frp_attempts = 0
+    for attempt_proxy in plan:
+        if time.monotonic() >= deadline_ts:
+            errors.append("deadline total excedido antes de nova tentativa")
+            break
+        is_frp = bool(proxy_pool.frp_proxy) and attempt_proxy == proxy_pool.frp_proxy
+        if is_frp:
+            frp_attempts += 1
+            if frp_attempts > 1:
+                time.sleep(min(2 * frp_attempts, 6))  # backoff curto entre retries do residencial
         try:
-            cmd = _build_cmd(url, fmt, attempt_proxy, q)
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
-            while True:
-                chunk = proc.stdout.read(65536)
-                if not chunk:
-                    break
-                bytes_sent += len(chunk)
-                yield chunk
-            proc.wait()
-            dur = round(time.time() - start, 1)
-            if bytes_sent == 0:
-                err_text = ""
-                try:
-                    err_text = (proc.stderr.read() or b"").decode("utf-8", errors="ignore")
-                except Exception:
-                    pass
-                if is_content_error(err_text):
-                    # O video em si esta indisponivel: fail-fast, sem quarantena
-                    # e sem tentar outros proxies (nenhum proxy revive um video morto).
-                    content_error = err_text.strip()[:300]
-                    break
-                if attempt_proxy:
-                    proxy_pool.mark_failure(attempt_proxy)
-                continue
+            path, size, err_text = _run_attempt(url, fmt, q, attempt_proxy, deadline_ts)
+        except Exception:
+            with open(os.path.join(DATA_DIR, 'error.log'), 'a') as lf:
+                lf.write(f"{time.time()} - attempt error (proxy={attempt_proxy}): {traceback.format_exc()}\n")
+            if attempt_proxy:
+                proxy_pool.mark_failure(attempt_proxy, error="connection error")
+            errors.append(f"{attempt_proxy}: excecao interna")
+            continue
+        if size > 0:
+            if attempt_proxy:
+                proxy_pool.mark_success(attempt_proxy)
+            dur = round(time.monotonic() - start, 1)
             data_manager.add_download({
-                'url': url, 'format': fmt, 'size': bytes_sent, 'duration_s': dur,
+                'url': url, 'format': fmt, 'size': size, 'duration_s': dur,
                 'timestamp': time.time(), 'status': 'completed', 'proxy': bool(attempt_proxy),
                 'platform': _detect_platform(url), 'title': title, 'thumbnail': thumb,
                 'quality': q,
             })
-            return
-        except Exception as e:
-            with open(os.path.join(DATA_DIR, 'error.log'), 'a') as lf:
-                lf.write(f"{time.time()} - stream error (proxy={attempt_proxy}): {traceback.format_exc()}\n")
-            if attempt_proxy:
-                proxy_pool.mark_failure(attempt_proxy)
-            continue
-    dur = round(time.time() - start, 1)
+            logging.info(f"[download] ok via {attempt_proxy or 'direto'}: {size} bytes em {dur}s")
+            return path, size
+        # zero bytes: classifica e decide (nunca devolve 200 vazio)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        kind = classify_error(err_text)
+        label = 'residencial' if is_frp else (attempt_proxy or 'direto')
+        errors.append(f"{label}: {err_text.strip()[:160]}")
+        logging.warning(f"[download] tentativa {label} falhou ({kind}): {err_text.strip()[:200]}")
+        if kind == 'content':
+            data_manager.add_download({
+                'url': url, 'format': fmt, 'status': 'failed',
+                'error': f'conteudo indisponivel: {err_text.strip()[:300]}',
+                'timestamp': time.time(), 'duration_s': round(time.monotonic() - start, 1),
+                'platform': _detect_platform(url), 'title': title, 'thumbnail': thumb, 'quality': q,
+            })
+            raise DownloadError(404, f"Video indisponivel: {err_text.strip()[:300]}")
+        if attempt_proxy:
+            proxy_pool.mark_failure(attempt_proxy, error=err_text)
+    dur = round(time.monotonic() - start, 1)
+    detail = f"Download falhou apos {dur:.0f}s: " + " | ".join(errors[-4:])
     data_manager.add_download({
-        'url': url, 'format': fmt, 'status': 'failed',
-        'error': (f'conteudo indisponivel: {content_error}' if content_error
-                  else 'sem bytes produzidos'),
+        'url': url, 'format': fmt, 'status': 'failed', 'error': detail[:500],
         'timestamp': time.time(), 'duration_s': dur, 'platform': _detect_platform(url),
         'title': title, 'thumbnail': thumb, 'quality': q,
     })
+    raise DownloadError(502, detail)
+
+
+def stream_download(url, fmt, q=0, meta=None):
+    """Compat: gera os bytes do arquivo preparado (levanta DownloadError)."""
+    path, _size = prepare_download(url, fmt, q, meta)
+    try:
+        with open(path, 'rb') as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def _extract_info_sync(url, proxy, ydl_kwargs):
@@ -325,10 +450,18 @@ async def api_download(request: Request, url: str, fmt: str = 'mp4', q: int = 0,
     if api_key != API_KEY:
         raise HTTPException(status_code=403, detail="API Key invalida")
     ext = 'mp3' if fmt == 'mp3' else 'mp4'
-    return StreamingResponse(stream_download(url, fmt, q),
-        media_type=("audio/mpeg" if fmt == 'mp3' else "video/mp4"),
-        headers={"Content-Disposition": f'attachment; filename="media.{ext}"',
-                 "Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+    loop = asyncio.get_running_loop()
+    try:
+        path, size = await loop.run_in_executor(executor, prepare_download, url, fmt, q)
+    except DownloadError as e:
+        # Erro explicito p/ o cliente retryar com motivo — nunca 200 vazio.
+        raise HTTPException(status_code=e.status, detail=e.detail)
+    from fastapi.responses import FileResponse
+    from starlette.background import BackgroundTask
+    return FileResponse(path, media_type=("audio/mpeg" if fmt == 'mp3' else "video/mp4"),
+        filename=f"media.{ext}",
+        headers={"Cache-Control": "no-store", "Content-Length": str(size)},
+        background=BackgroundTask(lambda p=path: os.path.exists(p) and os.unlink(p)))
 
 
 def _fetch_meta(url):
@@ -352,10 +485,16 @@ async def stream(request: Request, url: str, fmt: str = 'mp4', q: int = 0):
     fn = f"media_{int(time.time())}.{ext}"
     loop = asyncio.get_running_loop()
     meta = await loop.run_in_executor(executor, _fetch_meta, url)
-    return StreamingResponse(stream_download(url, fmt, q, meta),
-        media_type=("audio/mpeg" if fmt == 'mp3' else "video/mp4"),
-        headers={"Content-Disposition": f'attachment; filename="{fn}"',
-                 "Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+    try:
+        path, size = await loop.run_in_executor(executor, prepare_download, url, fmt, q, meta)
+    except DownloadError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)
+    from fastapi.responses import FileResponse
+    from starlette.background import BackgroundTask
+    return FileResponse(path, media_type=("audio/mpeg" if fmt == 'mp3' else "video/mp4"),
+        filename=fn,
+        headers={"Cache-Control": "no-store", "Content-Length": str(size)},
+        background=BackgroundTask(lambda p=path: os.path.exists(p) and os.unlink(p)))
 @app.get('/api/history')
 async def get_history(request: Request):
     if not is_authenticated(request): raise HTTPException(status_code=401)
@@ -386,15 +525,23 @@ async def get_proxies(request: Request):
 
 @app.get('/api/info')
 async def get_info(url: str):
-    candidates = proxy_pool.get_candidates(limit=5)
+    # Plano com retry proprio do residencial + deadline total: extract_info
+    # sem timeout ja pendurou /api/info por 120s+ (14/dez).
+    plan = proxy_pool.attempt_plan(frp_retries=2, max_public=MAX_PUBLIC_ATTEMPTS)
     last_err = None
     loop = asyncio.get_running_loop()
-    for px in candidates:
+    deadline = time.monotonic() + INFO_DEADLINE_S
+    for px in plan:
+        remaining = deadline - time.monotonic()
+        if remaining <= 2:
+            break
         try:
-            info = await loop.run_in_executor(
-                executor, _extract_info_sync, url, px,
-                {'format': 'best', 'socket_timeout': 10,
-                 'extractor_args': {'youtube': {'player_client': ['android', 'mweb', 'web']}}})
+            info = await asyncio.wait_for(
+                loop.run_in_executor(
+                    executor, _extract_info_sync, url, px,
+                    {'format': 'best', 'socket_timeout': 10, 'retries': 1,
+                     'extractor_args': {'youtube': {'player_client': ['android', 'mweb', 'web']}}}),
+                timeout=min(INFO_ATTEMPT_TIMEOUT_S, remaining))
             if info.get('entries'): info = info['entries'][0]
             safe = {k: info.get(k) for k in ('title', 'duration', 'thumbnail',
                      'uploader', 'view_count', 'webpage_url') if k in info}
@@ -417,44 +564,58 @@ async def get_info(url: str):
             fmts.sort(key=lambda x: x['height'], reverse=True)
             safe['formats'] = fmts[:12]
             safe['has_audio'] = any(f.get('acodec') != 'none' for f in info.get('formats', []))
+            if px:
+                proxy_pool.mark_success(px)
             return safe
+        except HTTPException:
+            raise
         except Exception as e:
             last_err = e
+            err_text = "connection timeout" if isinstance(e, asyncio.TimeoutError) else str(e)
             if is_content_error(e):
                 # O video em si esta indisponivel: fail-fast, sem quarantena e
                 # sem tentar outros proxies (nenhum proxy revive um video morto).
                 raise HTTPException(status_code=404,
                                     detail=f"Video indisponivel: {str(e)[:200]}")
             if px:
-                proxy_pool.mark_failure(px)
-    raise HTTPException(status_code=500, detail=f"Falha ao obter informacoes: {str(last_err)[:100]}")
+                proxy_pool.mark_failure(px, error=err_text)
+    raise HTTPException(status_code=502, detail=f"Falha ao obter informacoes: {str(last_err)[:200]}")
 
 
 @app.get('/api/transcript')
 async def get_transcript(url: str):
-    candidates = proxy_pool.get_candidates(limit=5)
+    plan = proxy_pool.attempt_plan(frp_retries=2, max_public=MAX_PUBLIC_ATTEMPTS)
     loop = asyncio.get_running_loop()
-    for px in candidates:
+    deadline = time.monotonic() + INFO_DEADLINE_S
+    for px in plan:
+        remaining = deadline - time.monotonic()
+        if remaining <= 2:
+            break
         try:
-            info = await loop.run_in_executor(
-                executor, _extract_info_sync, url, px,
-                {'writesubtitles': True, 'writeautomaticsub': True, 'skip_download': True,
-                 'subtitlesformat': 'json3', 'outtmpl': '/tmp/tr_%(id)s',
-                 'socket_timeout': 10,
-                 'extractor_args': {'youtube': {'player_client': ['android', 'mweb']}}})
+            info = await asyncio.wait_for(
+                loop.run_in_executor(
+                    executor, _extract_info_sync, url, px,
+                    {'writesubtitles': True, 'writeautomaticsub': True, 'skip_download': True,
+                     'subtitlesformat': 'json3', 'outtmpl': '/tmp/tr_%(id)s',
+                     'socket_timeout': 10, 'retries': 1,
+                     'extractor_args': {'youtube': {'player_client': ['android', 'mweb']}}}),
+                timeout=min(INFO_ATTEMPT_TIMEOUT_S, remaining))
             subs = info.get('subtitles', {}) or info.get('automatic_captions', {}) or {}
             if not subs:
                 return {'available': False, 'message': 'Sem transcricao disponivel'}
             lang = 'pt' if 'pt' in subs else (list(subs.keys())[0] if subs else None)
             if not lang:
                 return {'available': False, 'message': 'Sem transcricao disponivel'}
+            if px:
+                proxy_pool.mark_success(px)
             return {'available': True, 'lang': lang, 'languages': list(subs.keys())}
         except Exception as e:
             if is_content_error(e):
                 return {'available': False,
                         'message': f'Video indisponivel: {str(e)[:200]}'}
             if px:
-                proxy_pool.mark_failure(px)
+                err_text = "connection timeout" if isinstance(e, asyncio.TimeoutError) else str(e)
+                proxy_pool.mark_failure(px, error=err_text)
     return {'available': False, 'message': 'Falha ao verificar transcricao'}
 
 @app.get('/api/config/api')
