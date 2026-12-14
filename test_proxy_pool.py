@@ -2,7 +2,7 @@
 """Testes da Parte 1 — fork yt-dlp-server.
 
 Prova (sem rede; urlopen mockado):
-  1. pin do yt-dlp em requirements.txt == 2026.10.26 (ultima estavel).
+  1. pin do yt-dlp em requirements.txt == 2026.12.12 (ultima estavel).
   2. residencial (FRP_PROXY_URL) sempre primeiro, inclusive com PROXY_URL setado.
   3. listas buscadas DIRETO do link a cada uso (TTL curto): sem fetch dentro
      do TTL, com fetch apos o TTL expirar.
@@ -21,7 +21,7 @@ import urllib.request
 from unittest import mock
 
 import proxy_pool
-from proxy_pool import SmartProxyPool, BUILTIN_SOURCES, is_content_error
+from proxy_pool import SmartProxyPool, BUILTIN_SOURCES, is_content_error, classify_error
 
 FRP = "socks5h://tailscale:1080"
 
@@ -109,7 +109,7 @@ class PoolTestCase(unittest.TestCase):
         req = os.path.join(os.path.dirname(os.path.abspath(__file__)), "requirements.txt")
         with open(req) as f:
             lines = [l.strip() for l in f]
-        self.assertIn("yt-dlp==2026.10.26", lines,
+        self.assertIn("yt-dlp==2026.12.12", lines,
                       "pin do yt-dlp deve ser a ultima estavel (2026.10.26)")
 
     def test_residencial_primeiro(self):
@@ -243,6 +243,68 @@ class ContentErrorTestCase(unittest.TestCase):
     def test_vazio_e_none_nao_sao_conteudo(self):
         self.assertFalse(is_content_error(""))
         self.assertFalse(is_content_error(None))
+
+
+class FrpQuarantineTestCase(PoolTestCase):
+    """Regressao 14/dez: o pool quarentenou o residencial (tailscale) por
+    falha transitoria e queimou o deadline do cliente em proxies publicos
+    lentos, embora o residencial respondesse em ~10s. O residencial so pode
+    cair por falhas REAIS de conexao repetidas."""
+
+    BOTCHECK = "Sign in to confirm you're not a bot"
+    FORMAT_ERR = "ERROR: [youtube] gWML1_r4oYk: Requested format is not available"
+    CONN_ERR = "Unable to connect to proxy: Tunnel connection failed: 500"
+    CONTENT_ERR = "ERROR: [youtube] x: This video is unavailable"
+
+    def test_classify_error(self):
+        self.assertEqual(classify_error(self.BOTCHECK), "transient")
+        self.assertEqual(classify_error(self.FORMAT_ERR), "transient")
+        self.assertEqual(classify_error(self.CONN_ERR), "connection")
+        self.assertEqual(classify_error(self.CONTENT_ERR), "content")
+        self.assertEqual(classify_error("algo estranho"), "other")
+
+    def test_frp_nao_quarentena_por_botcheck_nem_formato(self):
+        pool = self.make_pool(FakeUrlopen())
+        for err in (self.BOTCHECK, self.FORMAT_ERR, self.CONTENT_ERR):
+            self.assertFalse(pool.mark_failure(FRP, error=err))
+            self.assertNotIn(FRP, pool.quarantine_until)
+        # e continua sendo o candidato #1
+        self.assertEqual(pool.get_candidates(limit=3)[0], FRP)
+
+    def test_frp_quarentena_so_apos_falhas_de_conexao_repetidas(self):
+        pool = self.make_pool(FakeUrlopen())
+        self.assertFalse(pool.mark_failure(FRP, error=self.CONN_ERR))
+        self.assertFalse(pool.mark_failure(FRP, error=self.CONN_ERR))
+        self.assertNotIn(FRP, pool.quarantine_until)
+        self.assertTrue(pool.mark_failure(FRP, error=self.CONN_ERR))
+        self.assertIn(FRP, pool.quarantine_until)
+        # quarentenado legitimamente: sai da frente (nao queima deadline)
+        self.assertNotIn(FRP, pool.get_candidates(limit=3))
+
+    def test_frp_sucesso_zera_contador(self):
+        pool = self.make_pool(FakeUrlopen())
+        pool.mark_failure(FRP, error=self.CONN_ERR)
+        pool.mark_failure(FRP, error=self.CONN_ERR)
+        pool.mark_success(FRP)
+        self.assertEqual(pool.frp_consecutive_failures, 0)
+        self.assertFalse(pool.mark_failure(FRP, error=self.CONN_ERR))
+        self.assertNotIn(FRP, pool.quarantine_until)
+
+    def test_publico_quarentena_na_primeira_falha(self):
+        pool = self.make_pool(FakeUrlopen())
+        pub = "http://1.2.3.4:8080"
+        self.assertTrue(pool.mark_failure(pub, error=self.BOTCHECK))
+        self.assertIn(pub, pool.quarantine_until)
+
+    def test_attempt_plan_residencial_com_retry_antes_dos_publicos(self):
+        pool = self.make_pool(FakeUrlopen())
+        pool.active_proxies = ["http://1.2.3.4:8080", "http://9.9.9.9:3128",
+                               "http://10.0.0.1:80", "http://10.0.0.2:80"]
+        plan = pool.attempt_plan(frp_retries=3, max_public=2)
+        self.assertEqual(plan[:3], [FRP, FRP, FRP])
+        publics = [p for p in plan if p not in (FRP, None)]
+        self.assertEqual(len(publics), 2)
+        self.assertEqual(plan[-1], None)  # direto por ultimo
 
 
 if __name__ == "__main__":
