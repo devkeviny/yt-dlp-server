@@ -296,6 +296,17 @@ class FrpQuarantineTestCase(PoolTestCase):
         self.assertTrue(pool.mark_failure(pub, error=self.BOTCHECK))
         self.assertIn(pub, pool.quarantine_until)
 
+    def test_info_sem_format_best(self):
+        # Regressao 14/dez: /api/info com format='best' + client android
+        # devolve "Requested format is not available" e derruba a extracao
+        # mesmo com o residencial saudavel. Info nao pode selecionar formato.
+        main_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.py")
+        with open(main_py) as f:
+            src = f.read()
+        info_section = src.split("async def get_info")[1].split("@app.get")[0]
+        self.assertNotIn("'format': 'best'", info_section)
+        self.assertNotIn('"format": "best"', info_section)
+
     def test_attempt_plan_residencial_com_retry_antes_dos_publicos(self):
         pool = self.make_pool(FakeUrlopen())
         pool.active_proxies = ["http://1.2.3.4:8080", "http://9.9.9.9:3128",
