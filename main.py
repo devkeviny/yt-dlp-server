@@ -203,7 +203,7 @@ def _detect_platform(url):
 def _build_cmd(url, fmt, proxy, q=0):
     cmd = ['yt-dlp', url, '--quiet', '--no-warnings', '--no-playlist', '-o', '-',
            '--retries', '2', '--fragment-retries', '2', '--socket-timeout', '20',
-           '--extractor-args', 'youtube:player_client=android']
+           '--extractor-args', 'youtube:player_client=android,mweb,web']
     if proxy:
         cmd += ['--proxy', proxy]
     if fmt == 'mp4':
@@ -531,16 +531,23 @@ async def get_info(url: str):
     last_err = None
     loop = asyncio.get_running_loop()
     deadline = time.monotonic() + INFO_DEADLINE_S
-    for px in plan:
+    for attempt_idx, px in enumerate(plan):
         remaining = deadline - time.monotonic()
         if remaining <= 2:
             break
+        # Sem 'format': info so precisa de metadados + lista de formatos.
+        # Com format='best', o client android devolve "Requested format is
+        # not available" (so formatos SABR) e a extracao inteira falha —
+        # foi o erro das tentativas do residencial em 14/dez. A ordem dos
+        # player_clients rotaciona a cada retry p/ variar a resposta.
+        clients = (['android', 'mweb', 'web'] if attempt_idx % 2 == 0
+                   else ['mweb', 'web', 'android'])
         try:
             info = await asyncio.wait_for(
                 loop.run_in_executor(
                     executor, _extract_info_sync, url, px,
-                    {'format': 'best', 'socket_timeout': 10, 'retries': 1,
-                     'extractor_args': {'youtube': {'player_client': ['android', 'mweb', 'web']}}}),
+                    {'socket_timeout': 10, 'retries': 1,
+                     'extractor_args': {'youtube': {'player_client': clients}}}),
                 timeout=min(INFO_ATTEMPT_TIMEOUT_S, remaining))
             if info.get('entries'): info = info['entries'][0]
             safe = {k: info.get(k) for k in ('title', 'duration', 'thumbnail',
