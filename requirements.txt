@@ -1,6 +1,7 @@
 fastapi
 uvicorn[standard]
 yt-dlp==2026.12.12
+yt-dlp-ejs
 requests
 pydantic
 psutil

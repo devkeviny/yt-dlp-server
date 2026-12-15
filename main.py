@@ -389,14 +389,18 @@ def stream_download(url, fmt, q=0, meta=None):
             pass
 
 
-def _extract_info_sync(url, proxy, ydl_kwargs):
+def _extract_info_sync(url, proxy, ydl_kwargs, process=True):
     """Extracao sincrona do yt-dlp — SEMPRE via run_in_executor: extract_info
     bloqueia por segundos/minutos e nunca pode rodar no event loop (trava o
-    /test-health e derruba o healthcheck do container — incidente 17/nov)."""
+    /test-health e derruba o healthcheck do container — incidente 17/nov).
+
+    process=False pula a selecao de formato: em sessao SABR-only a selecao
+    falha ("Requested format is not available") mesmo com metadados ok.
+    """
     opts = {'proxy': proxy, 'quiet': True, 'no_warnings': True, 'noplaylist': True}
     opts.update(ydl_kwargs)
     with yt_dlp.YoutubeDL(opts) as ydl:
-        return ydl.extract_info(url, download=False)
+        return ydl.extract_info(url, download=False, process=process)
 
 # ============================================================
 # Routes
@@ -542,13 +546,25 @@ async def get_info(url: str):
         # player_clients rotaciona a cada retry p/ variar a resposta.
         clients = (['android', 'mweb', 'web'] if attempt_idx % 2 == 0
                    else ['mweb', 'web', 'android'])
+        info_opts = {'socket_timeout': 10, 'retries': 1,
+                     'extractor_args': {'youtube': {'player_client': clients}}}
         try:
-            info = await asyncio.wait_for(
-                loop.run_in_executor(
-                    executor, _extract_info_sync, url, px,
-                    {'socket_timeout': 10, 'retries': 1,
-                     'extractor_args': {'youtube': {'player_client': clients}}}),
-                timeout=min(INFO_ATTEMPT_TIMEOUT_S, remaining))
+            try:
+                info = await asyncio.wait_for(
+                    loop.run_in_executor(
+                        executor, _extract_info_sync, url, px, info_opts, True),
+                    timeout=min(INFO_ATTEMPT_TIMEOUT_S, remaining))
+            except Exception as e1:
+                if is_content_error(e1):
+                    raise
+                # Sessao SABR/formato: metadados sem selecao de formato.
+                remaining2 = deadline - time.monotonic()
+                if remaining2 <= 2:
+                    raise
+                info = await asyncio.wait_for(
+                    loop.run_in_executor(
+                        executor, _extract_info_sync, url, px, info_opts, False),
+                    timeout=min(INFO_ATTEMPT_TIMEOUT_S, remaining2))
             if info.get('entries'): info = info['entries'][0]
             safe = {k: info.get(k) for k in ('title', 'duration', 'thumbnail',
                      'uploader', 'view_count', 'webpage_url') if k in info}

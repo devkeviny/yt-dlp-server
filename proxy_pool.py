@@ -118,6 +118,7 @@ TRANSIENT_ERROR_PATTERNS = (
     "try again later",
     "player response",
     "incomplete data received",
+    "drm protected",  # client tv devolve DRM p/ video normal: variar client
 )
 
 # Falhas REAIS de conexao do proxy: so estas contam para quarentenar o

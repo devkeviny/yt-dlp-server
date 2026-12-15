@@ -296,6 +296,19 @@ class FrpQuarantineTestCase(PoolTestCase):
         self.assertTrue(pool.mark_failure(pub, error=self.BOTCHECK))
         self.assertIn(pub, pool.quarantine_until)
 
+    def test_dockerfile_tem_runtime_js_e_ejs(self):
+        # Regressao 14/dez: sem runtime JS o yt-dlp nao resolve o
+        # n-challenge, os formatos vem sem URL (SABR) e todo download
+        # falha com "Requested format is not available".
+        base = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(base, "Dockerfile")) as f:
+            dockerfile = f.read()
+        self.assertIn("deno.land/install.sh", dockerfile)
+        with open(os.path.join(base, "requirements.txt")) as f:
+            req = f.read()
+        self.assertIn("yt-dlp-ejs", req)
+        self.assertEqual(classify_error("This video is DRM protected"), "transient")
+
     def test_info_sem_format_best(self):
         # Regressao 14/dez: /api/info com format='best' + client android
         # devolve "Requested format is not available" e derruba a extracao
