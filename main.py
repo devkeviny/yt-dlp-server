@@ -217,7 +217,7 @@ def _build_cmd(url, fmt, proxy, q=0):
         if q and q > 0:
             cmd += ['--audio-quality', f'{q}k']
         else:
-            cmd += ['--audio-quality', '192']
+            cmd += ['--audio-quality', '192k']
     return cmd
 
 class DownloadError(Exception):
@@ -486,9 +486,11 @@ async def stream(request: Request, url: str, fmt: str = 'mp4', q: int = 0):
     if not is_authenticated(request):
         raise HTTPException(status_code=401, detail="Not authenticated")
     ext = 'mp3' if fmt == 'mp3' else 'mp4'
-    fn = f"media_{int(time.time())}.{ext}"
     loop = asyncio.get_running_loop()
     meta = await loop.run_in_executor(executor, _fetch_meta, url)
+    _title = (meta or {}).get('title') or ''
+    _slug = re.sub(r'[^A-Za-z0-9 _.-]+', '', _title).strip().replace(' ', '_')[:80]
+    fn = f"{_slug}.{ext}" if _slug else f"media_{int(time.time())}.{ext}"
     try:
         path, size = await loop.run_in_executor(executor, prepare_download, url, fmt, q, meta)
     except DownloadError as e:
@@ -565,9 +567,23 @@ async def get_info(url: str):
                     loop.run_in_executor(
                         executor, _extract_info_sync, url, px, info_opts, False),
                     timeout=min(INFO_ATTEMPT_TIMEOUT_S, remaining2))
+            if info.get('entries') and str(url).startswith('ytsearch'):
+                # Busca: devolve TODOS os candidatos p/ o cliente confirmar
+                # ("É essa música?") em vez de colapsar no primeiro.
+                entries = []
+                for e in info['entries'][:10]:
+                    if not isinstance(e, dict):
+                        continue
+                    entries.append({k: e.get(k) for k in ('id', 'title', 'duration',
+                        'thumbnail', 'uploader', 'channel', 'view_count',
+                        'webpage_url', 'url') if k in e})
+                if px:
+                    proxy_pool.mark_success(px)
+                return {'platform': 'youtube', 'entries': entries}
             if info.get('entries'): info = info['entries'][0]
-            safe = {k: info.get(k) for k in ('title', 'duration', 'thumbnail',
+            safe = {k: info.get(k) for k in ('id', 'title', 'duration', 'thumbnail',
                      'uploader', 'view_count', 'webpage_url') if k in info}
+            safe['platform'] = _detect_platform(url)
             # Lista de qualidades para o usuario escolher
             fmts = []
             seen = set()

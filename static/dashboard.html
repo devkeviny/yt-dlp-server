@@ -113,6 +113,43 @@ body{background:#131313;color:#e5e2e1;font-family:Inter,sans-serif;margin:0}
 </div>
 </main>
 
+
+<!-- Modal de conversão/download -->
+<div id="dl-modal" class="fixed inset-0 z-[90] hidden items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+  <div class="glass rounded-2xl max-w-lg w-full p-6 relative">
+    <button onclick="closeModal()" class="absolute top-3 right-3 text-onSurfaceVariant hover:text-onSurface material-symbols-outlined">close</button>
+    <h3 class="text-primary flex items-center gap-2 mb-4"><span class="material-symbols-outlined">download</span> Converter e baixar</h3>
+    <div id="modal-loading" class="flex items-center gap-3 text-onSurfaceVariant text-sm py-6 justify-center"><span class="material-symbols-outlined animate-spin">sync</span> Analisando o link...</div>
+    <div id="modal-body" class="hidden">
+      <div class="flex gap-4 mb-4">
+        <img id="m-thumb" class="w-36 aspect-video rounded-xl object-cover border border-white/10"/>
+        <div class="flex-1 min-w-0">
+          <h4 id="m-title" class="text-onSurface font-semibold leading-snug"></h4>
+          <p id="m-meta" class="text-xs text-onSurfaceVariant font-mono mt-1"></p>
+          <span id="m-platform" class="inline-block mt-2 px-2 py-0.5 rounded bg-surfaceVariant text-primary text-[10px] font-mono uppercase"></span>
+        </div>
+      </div>
+      <div class="grid grid-cols-2 gap-2 bg-surfaceContainerLowest p-1 rounded-lg mb-3">
+        <button id="m-btn-mp4" onclick="modalSelectFmt('mp4')" class="py-2 rounded text-sm font-bold">MP4 VÍDEO</button>
+        <button id="m-btn-mp3" onclick="modalSelectFmt('mp3')" class="py-2 rounded text-sm font-bold">MP3 ÁUDIO</button>
+      </div>
+      <label class="text-[10px] text-onSurfaceVariant uppercase tracking-widest">Qualidade</label>
+      <select id="m-quality" class="w-full bg-surfaceContainerLowest border border-white/10 rounded-lg px-3 py-2.5 text-onSurface text-sm outline-none mb-4"></select>
+      <div id="m-progress" class="hidden mb-4">
+        <div class="flex justify-between text-xs font-mono text-onSurfaceVariant mb-1"><span id="m-prog-text">Convertendo...</span><span id="m-prog-pct"></span></div>
+        <div class="w-full h-2 bg-surfaceContainerLowest rounded-full overflow-hidden"><div id="m-prog-bar" class="h-full bg-primaryContainer progress-bar" style="width:0%"></div></div>
+      </div>
+      <div id="m-error" class="hidden mb-4 px-3 py-2 rounded-lg bg-errorContainer/60 text-error text-sm"></div>
+      <div id="m-done" class="hidden mb-4 px-3 py-2 rounded-lg bg-surfaceVariant text-onSurface text-sm"></div>
+      <div class="flex gap-2">
+        <button id="m-download-btn" onclick="modalDownload()" class="flex-1 py-3 bg-primaryContainer text-onPrimaryContainer font-bold rounded-lg flex items-center justify-center gap-2"><span class="material-symbols-outlined">download</span> Converter e baixar</button>
+        <button id="m-save-btn" onclick="modalSaveAgain()" class="hidden flex-1 py-3 bg-surfaceVariant text-onSurface font-bold rounded-lg items-center justify-center gap-2"><span class="material-symbols-outlined">save</span> Salvar arquivo</button>
+        <button onclick="closeModal()" class="px-4 py-3 bg-surfaceVariant text-onSurfaceVariant font-bold rounded-lg">Fechar</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="fixed top-20 right-6 z-[100] opacity-0 pointer-events-none max-w-xs px-4 py-3 rounded-lg border text-sm"></div>
 <script>
 renderLogo('horizontal','md',document.getElementById('logo'));
@@ -199,21 +236,114 @@ function setProgress(show,text,pct){
   document.getElementById('prog-text').textContent=text||'Processando...';
   document.getElementById('prog-bar').style.width=(pct||30)+'%';
 }
+let modalFmt='mp4', modalInfo=null, modalBlobUrl=null, modalFilename='';
+
+function detectPlatformClient(url){
+  const u=(url||'').toLowerCase();
+  for(const n of ['youtube','youtu.be','tiktok','instagram','twitter','x.com','facebook','vimeo','twitch','soundcloud']) if(u.includes(n)) return n==='youtu.be'?'youtube':n;
+  return 'outra plataforma';
+}
+function fmtDur(d){ if(!d)return'--'; d=Math.round(d); const h=Math.floor(d/3600),m=Math.floor(d%3600/60),s=d%60; return (h?h+'h':'')+m+'m'+String(s).padStart(2,'0')+'s'; }
+function slugName(t,ext){ const base=(t||'media').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^A-Za-z0-9 _.-]+/g,'').trim().replace(/\s+/g,'_').slice(0,80); return (base||'media')+'.'+ext; }
+
+function openModal(){
+  const m=document.getElementById('dl-modal'); m.classList.remove('hidden'); m.classList.add('flex');
+}
+function closeModal(){
+  const m=document.getElementById('dl-modal'); m.classList.add('hidden'); m.classList.remove('flex');
+}
+function modalSelectFmt(f){
+  modalFmt=f;
+  document.getElementById('m-btn-mp4').className='py-2 rounded text-sm font-bold '+(f==='mp4'?'bg-primaryContainer text-onPrimaryContainer':'text-onSurfaceVariant');
+  document.getElementById('m-btn-mp3').className='py-2 rounded text-sm font-bold '+(f==='mp3'?'bg-primaryContainer text-onPrimaryContainer':'text-onSurfaceVariant');
+  const sel=document.getElementById('m-quality'); sel.innerHTML='';
+  const add=(v,t,selDefault)=>{ const o=document.createElement('option'); o.value=v; o.textContent=t; if(selDefault)o.selected=true; sel.appendChild(o); };
+  if(f==='mp3'){ add('320','MP3 320 kbps (melhor)'); add('192','MP3 192 kbps (padrão)',true); add('128','MP3 128 kbps (menor)'); }
+  else {
+    const hs=[...new Set((modalInfo&&modalInfo.formats||[]).map(x=>x.height))].sort((a,b)=>b-a);
+    if(!hs.length){ add('0','MP4 melhor qualidade',true); }
+    else hs.slice(0,6).forEach((h,i)=>add(String(h),'MP4 '+h+'p',i===0));
+  }
+}
 async function startDownload(){
   const url=document.getElementById('url-input').value.trim();
   if(!url){showToast('Informe a URL.',true);return;}
-  const btn=document.getElementById('dl-btn'); btn.disabled=true;
-  setProgress(true,'Iniciando conversão...',15);
+  openModal();
+  document.getElementById('modal-loading').classList.remove('hidden');
+  document.getElementById('modal-body').classList.add('hidden');
+  document.getElementById('m-error').classList.add('hidden');
+  document.getElementById('m-done').classList.add('hidden');
+  document.getElementById('m-save-btn').classList.add('hidden');
+  document.getElementById('m-download-btn').classList.remove('hidden');
+  document.getElementById('m-progress').classList.add('hidden');
   try{
-    const q=selectedFmt==='mp3'?document.getElementById('quality').value:document.getElementById('quality').value;
-    // dispara o stream (download direto, sem salvar no servidor)
-    const a=document.createElement('a'); a.href='/stream?url='+encodeURIComponent(url)+'&fmt='+selectedFmt+'&q='+q;
-    a.download=''; document.body.appendChild(a); a.click(); a.remove();
-    setProgress(true,'Convertendo e enviando...',60);
-    setTimeout(()=>{ setProgress(true,'Conversão pronta ✓',100); showToast('Download concluído — arquivo salvo.'); },2500);
-    setTimeout(()=>{ setProgress(false); refreshHistory(); },3500);
-  }catch(e){showToast('Erro: '+e.message,true); setProgress(false);}
-  finally{ setTimeout(()=>{btn.disabled=false;},1500); }
+    const r=await fetch('/api/info?url='+encodeURIComponent(url));
+    const d=await r.json();
+    if(!r.ok) throw new Error(d.detail||('Erro '+r.status+' ao analisar o link'));
+    modalInfo=d; currentInfo=d;
+    document.getElementById('m-thumb').src=d.thumbnail||'';
+    document.getElementById('m-title').textContent=d.title||'--';
+    document.getElementById('m-meta').textContent=(d.uploader||'')+' • '+fmtDur(d.duration)+(d.view_count?' • '+d.view_count.toLocaleString('pt-BR')+' views':'');
+    document.getElementById('m-platform').textContent=d.platform||detectPlatformClient(url);
+    modalSelectFmt(selectedFmt);
+    document.getElementById('modal-loading').classList.add('hidden');
+    document.getElementById('modal-body').classList.remove('hidden');
+  }catch(e){
+    document.getElementById('modal-loading').classList.add('hidden');
+    document.getElementById('modal-body').classList.remove('hidden');
+    const err=document.getElementById('m-error'); err.textContent='Não foi possível analisar: '+e.message; err.classList.remove('hidden');
+    document.getElementById('m-download-btn').classList.add('hidden');
+  }
+}
+async function modalDownload(){
+  const url=document.getElementById('url-input').value.trim();
+  const q=document.getElementById('m-quality').value;
+  const btn=document.getElementById('m-download-btn'); btn.disabled=true;
+  const err=document.getElementById('m-error'); err.classList.add('hidden');
+  document.getElementById('m-done').classList.add('hidden');
+  const prog=document.getElementById('m-progress'); prog.classList.remove('hidden');
+  const bar=document.getElementById('m-prog-bar'), pct=document.getElementById('m-prog-pct'), txt=document.getElementById('m-prog-text');
+  txt.textContent='Convertendo no servidor...'; bar.style.width='5%'; pct.textContent='';
+  try{
+    const resp=await fetch('/stream?url='+encodeURIComponent(url)+'&fmt='+modalFmt+'&q='+q,{credentials:'include'});
+    if(!resp.ok){
+      let detail='Erro '+resp.status;
+      try{ const j=await resp.json(); detail=j.detail||detail; }catch(_){}
+      throw new Error(detail);
+    }
+    const total=Number(resp.headers.get('Content-Length')||0);
+    const disp=resp.headers.get('Content-Disposition')||'';
+    const mFn=/filename="?([^";]+)"?/.exec(disp);
+    modalFilename=mFn?mFn[1]:slugName(modalInfo&&modalInfo.title,modalFmt);
+    const reader=resp.body.getReader(); const chunks=[]; let received=0;
+    txt.textContent='Baixando...';
+    while(true){
+      const {done,value}=await reader.read();
+      if(done)break;
+      chunks.push(value); received+=value.length;
+      if(total>0){ const p=Math.round(received/total*100); bar.style.width=p+'%'; pct.textContent=p+'% · '+fmtSize(received)+' / '+fmtSize(total); }
+      else { bar.style.width='60%'; pct.textContent=fmtSize(received); }
+    }
+    const blob=new Blob(chunks,{type:modalFmt==='mp3'?'audio/mpeg':'video/mp4'});
+    if(modalBlobUrl)URL.revokeObjectURL(modalBlobUrl);
+    modalBlobUrl=URL.createObjectURL(blob);
+    bar.style.width='100%'; pct.textContent=fmtSize(blob.size);
+    txt.textContent='Conversão pronta ✓';
+    modalSaveAgain();
+    const doneBox=document.getElementById('m-done');
+    doneBox.textContent='Arquivo pronto: '+modalFilename+' ('+fmtSize(blob.size)+'). Se o download não começou, toque em "Salvar arquivo".';
+    doneBox.classList.remove('hidden');
+    const saveBtn=document.getElementById('m-save-btn'); saveBtn.classList.remove('hidden'); saveBtn.classList.add('flex');
+    btn.classList.add('hidden');
+    refreshHistory();
+  }catch(e){
+    err.textContent='Falhou: '+e.message; err.classList.remove('hidden');
+    prog.classList.add('hidden');
+  }finally{ btn.disabled=false; }
+}
+function modalSaveAgain(){
+  if(!modalBlobUrl)return;
+  const a=document.createElement('a'); a.href=modalBlobUrl; a.download=modalFilename; document.body.appendChild(a); a.click(); a.remove();
 }
 
 function fmtSize(b){ if(!b||b===0)return'--'; const u=['B','KB','MB','GB']; let v=b,i=0; while(v>=1024&&i<3){v/=1024;i++;} return v.toFixed(1)+' '+u[i]; }
