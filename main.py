@@ -200,8 +200,11 @@ def _detect_platform(url):
 # ============================================================
 # Streaming download (passa direto pro usuario, nao salva)
 # ============================================================
-def _build_cmd(url, fmt, proxy, q=0):
-    cmd = ['yt-dlp', url, '--quiet', '--no-warnings', '--no-playlist', '-o', '-',
+def _build_cmd(url, fmt, proxy, q=0, outtmpl='out.%(ext)s'):
+    # Saída em ARQUIVO (nunca '-o -'): com stdout o yt-dlp pula o
+    # pós-processamento (-x/--audio-format e merge), e o "MP3" saía como
+    # o contêiner original (m4a) rotulado de mp3 — achado da Frente C.
+    cmd = ['yt-dlp', url, '--quiet', '--no-warnings', '--no-playlist', '-o', outtmpl,
            '--retries', '2', '--fragment-retries', '2', '--socket-timeout', '20',
            '--extractor-args', 'youtube:player_client=android,mweb,web']
     if proxy:
@@ -237,24 +240,50 @@ def _run_attempt(url, fmt, q, proxy, deadline_ts):
     requisicao (incidente 14/dez: >6 min sem responder).
     """
     import tempfile
-    tmpdir = os.path.join(DATA_DIR, 'tmpdl')
-    os.makedirs(tmpdir, exist_ok=True)
-    fd, path = tempfile.mkstemp(dir=tmpdir, suffix='.part')
-    err_path = path + '.err'
+    tmp_root = os.path.join(DATA_DIR, 'tmpdl')
+    os.makedirs(tmp_root, exist_ok=True)
+    workdir = tempfile.mkdtemp(dir=tmp_root)
+    err_path = os.path.join(workdir, 'stderr.log')
+    expected_ext = 'mp3' if fmt == 'mp3' else 'mp4'
+    expected_path = os.path.join(workdir, f'out.{expected_ext}')
+    path = expected_path
     size = 0
+
+    def dir_bytes():
+        total = 0
+        try:
+            for name in os.listdir(workdir):
+                if name == 'stderr.log':
+                    continue
+                try:
+                    total += os.path.getsize(os.path.join(workdir, name))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return total
+
+    def cleanup_workdir():
+        try:
+            for name in os.listdir(workdir):
+                try:
+                    os.unlink(os.path.join(workdir, name))
+                except OSError:
+                    pass
+            os.rmdir(workdir)
+        except OSError:
+            pass
+
     try:
-        cmd = _build_cmd(url, fmt, proxy, q)
-        with os.fdopen(fd, 'wb') as out, open(err_path, 'wb') as errf:
-            proc = subprocess.Popen(cmd, stdout=out, stderr=errf, bufsize=0)
+        cmd = _build_cmd(url, fmt, proxy, q, outtmpl=os.path.join(workdir, 'out.%(ext)s'))
+        with open(err_path, 'wb') as errf:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=errf, bufsize=0)
             started = time.monotonic()
             last_growth = started
             last_size = 0
             while True:
                 rc = proc.poll()
-                try:
-                    size = os.path.getsize(path)
-                except OSError:
-                    size = last_size
+                size = dir_bytes()
                 now = time.monotonic()
                 if size > last_size:
                     last_size = size
@@ -264,37 +293,46 @@ def _run_attempt(url, fmt, q, proxy, deadline_ts):
                 if now >= deadline_ts:
                     proc.kill()
                     proc.wait()
+                    cleanup_workdir()
                     return path, 0, f"deadline total de {DOWNLOAD_DEADLINE_S:.0f}s excedido"
                 if size == 0 and now - started > FIRST_BYTE_TIMEOUT_S:
                     proc.kill()
                     proc.wait()
+                    cleanup_workdir()
                     return path, 0, f"sem primeiro byte em {FIRST_BYTE_TIMEOUT_S:.0f}s (proxy lento/morto)"
                 if size > 0 and now - last_growth > STALL_TIMEOUT_S:
                     proc.kill()
                     proc.wait()
+                    cleanup_workdir()
                     return path, 0, f"fluxo travado por {STALL_TIMEOUT_S:.0f}s apos {size} bytes"
                 time.sleep(0.5)
-        size = os.path.getsize(path)
         err_text = ""
         try:
             with open(err_path, 'rb') as ef:
                 err_text = ef.read().decode('utf-8', errors='ignore')
         except Exception:
             pass
-        if size == 0 and not err_text.strip():
-            err_text = f"yt-dlp saiu com codigo {proc.returncode} sem produzir bytes"
-        return path, size, err_text
+        # Sucesso exige o arquivo FINAL no formato pedido (out.mp3/out.mp4):
+        # um .part ou o contêiner original (m4a) nunca é entregue rotulado.
+        size = 0
+        if os.path.exists(expected_path):
+            size = os.path.getsize(expected_path)
+        if size > 0:
+            # Remove sobras (origem pré-conversão, .part) mantendo o final.
+            for name in os.listdir(workdir):
+                if name != f'out.{expected_ext}':
+                    try:
+                        os.unlink(os.path.join(workdir, name))
+                    except OSError:
+                        pass
+            return expected_path, size, err_text
+        if not err_text.strip():
+            err_text = f"yt-dlp saiu com codigo {proc.returncode} sem produzir out.{expected_ext}"
+        cleanup_workdir()
+        return path, 0, err_text
     except Exception:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+        cleanup_workdir()
         raise
-    finally:
-        try:
-            os.unlink(err_path)
-        except OSError:
-            pass
 
 
 def prepare_download(url, fmt, q=0, meta=None):
@@ -370,6 +408,18 @@ def prepare_download(url, fmt, q=0, meta=None):
         'title': title, 'thumbnail': thumb, 'quality': q,
     })
     raise DownloadError(502, detail)
+
+
+def _cleanup_download(path):
+    """Remove o arquivo entregue e o diretório temporário da tentativa."""
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    try:
+        os.rmdir(os.path.dirname(path))
+    except OSError:
+        pass
 
 
 def stream_download(url, fmt, q=0, meta=None):
@@ -465,7 +515,7 @@ async def api_download(request: Request, url: str, fmt: str = 'mp4', q: int = 0,
     return FileResponse(path, media_type=("audio/mpeg" if fmt == 'mp3' else "video/mp4"),
         filename=f"media.{ext}",
         headers={"Cache-Control": "no-store", "Content-Length": str(size)},
-        background=BackgroundTask(lambda p=path: os.path.exists(p) and os.unlink(p)))
+        background=BackgroundTask(_cleanup_download, path))
 
 
 def _fetch_meta(url):
@@ -500,7 +550,7 @@ async def stream(request: Request, url: str, fmt: str = 'mp4', q: int = 0):
     return FileResponse(path, media_type=("audio/mpeg" if fmt == 'mp3' else "video/mp4"),
         filename=fn,
         headers={"Cache-Control": "no-store", "Content-Length": str(size)},
-        background=BackgroundTask(lambda p=path: os.path.exists(p) and os.unlink(p)))
+        background=BackgroundTask(_cleanup_download, path))
 @app.get('/api/history')
 async def get_history(request: Request):
     if not is_authenticated(request): raise HTTPException(status_code=401)
