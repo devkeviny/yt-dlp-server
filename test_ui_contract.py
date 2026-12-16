@@ -56,6 +56,13 @@ class UiContractTest(unittest.TestCase):
 
     def test_mp3_qualidade_padrao_com_k(self):
         self.assertIn("'--audio-quality', '192k'", MAIN)
+
+    def test_download_escreve_arquivo_nao_stdout(self):
+        # Com '-o -' o yt-dlp pula -x/--audio-format e o "MP3" sai como
+        # m4a rotulado (achado da Frente C em produção).
+        self.assertNotIn("'-o', '-'", MAIN)
+        self.assertIn("out.%(ext)s", MAIN)
+        self.assertIn("expected_ext", MAIN)
         self.assertIn("f'{q}k'", MAIN)
 
 
